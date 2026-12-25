@@ -1,23 +1,87 @@
-name: Build Windows EXE
-on: [push, workflow_dispatch]
+name: CI & Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
 permissions:
   contents: write
+
 jobs:
-  build:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Linux Tk & Xvfb
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Run pytest (Linux headless)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a pytest
+      - name: Run pytest (Windows)
+        if: runner.os == 'Windows'
+        run: pytest
+
+  build-windows:
+    name: Build Windows EXE
+    needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - run: pip install -r requirements.txt
-      - run: pyinstaller --onefile --windowed --name PDF-Merger main.py
-      - name: Publish release
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Generate icon assets
+        run: python scripts/generate_icon.py
+      - name: Build single-file executable
+        run: >
+          pyinstaller
+          --onefile
+          --windowed
+          --clean
+          --noconfirm
+          --name PDF-Merger-Pro
+          --icon assets/app_icon.ico
+          --add-data "assets;assets"
+          --collect-all tkinterdnd2
+          main.py
+      - name: Upload executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PDF-Merger-Pro-windows
+          path: dist/PDF-Merger-Pro.exe
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.8
-          name: PDF Merger v1.8
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v2.0.0' }}
+          name: PDF Merger Pro ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v2.0.0' }}
+          generate_release_notes: true
           body: |
-            Windows app: add PDF/JPG/PNG files and merge into one PDF.
-            Download PDF-Merger.exe. If Windows warns, click More info -> Run anyway.
-          files: dist/PDF-Merger.exe
+            Windows desktop app to organize and combine PDF and image files offline.
+
+            ### Highlights
+            - Modular architecture with background thumbnailing and atomic PDF merging
+            - Full Undo / Redo (`Ctrl+Z` / `Ctrl+Y`) with action labels
+            - Light & Dark theme toggle (`Ctrl+T`) with OS preference detection
+            - Card Grid and Compact List views (`Ctrl+1` / `Ctrl+2`)
+            - Background progress modal with Cancel and safe temp-file cleanup
+            - Complete keyboard shortcuts (`F1` / `Ctrl+/`)
+
+            Download **PDF-Merger-Pro.exe**. If Windows SmartScreen appears (unsigned binary), click **More info → Run anyway**.
+          files: dist/PDF-Merger-Pro.exe
