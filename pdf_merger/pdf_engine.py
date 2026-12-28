@@ -21,6 +21,10 @@ except ImportError:  # pragma: no cover
 
 from pdf_merger.models import FileItem
 
+# PyMuPDF (MuPDF) shares internal C state that is not safe for concurrent
+# multi-threaded calls (can hard-crash Windows builds without a traceback).
+_FITZ_LOCK = threading.RLock()
+
 
 class PdfEngineError(RuntimeError):
     """Raised when an operation fails due to missing dependencies or invalid files."""
@@ -114,37 +118,38 @@ def inspect_file(item: FileItem, thumb_size: tuple[int, int] = (140, 176)) -> In
     try:
         if item.is_pdf:
             ensure_dependencies()
-            with fitz.open(item.path) as doc:
-                if doc.needs_pass:
-                    return InspectionResult(
-                        item_id=item.item_id,
-                        size_bytes=size_bytes,
-                        page_count=None,
-                        width=None,
-                        height=None,
-                        thumbnail_png=None,
-                        error="Password-protected PDF",
-                    )
-                page_count = doc.page_count
-                if page_count == 0:
-                    return InspectionResult(
-                        item_id=item.item_id,
-                        size_bytes=size_bytes,
-                        page_count=0,
-                        width=None,
-                        height=None,
-                        thumbnail_png=None,
-                        error="Empty PDF (0 pages)",
-                    )
-                page = doc[0]
-                rect = page.rect
-                width, height = int(rect.width), int(rect.height)
-                thumb_png = None
-                if Image is not None:
-                    scale = min(thumb_size[0] / max(rect.width, 1), thumb_size[1] / max(rect.height, 1))
-                    scale = max(0.05, min(scale, 2.0))
-                    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-                    thumb_png = pix.tobytes("png")
+            with _FITZ_LOCK:
+                with fitz.open(item.path) as doc:
+                    if doc.needs_pass:
+                        return InspectionResult(
+                            item_id=item.item_id,
+                            size_bytes=size_bytes,
+                            page_count=None,
+                            width=None,
+                            height=None,
+                            thumbnail_png=None,
+                            error="Password-protected PDF",
+                        )
+                    page_count = doc.page_count
+                    if page_count == 0:
+                        return InspectionResult(
+                            item_id=item.item_id,
+                            size_bytes=size_bytes,
+                            page_count=0,
+                            width=None,
+                            height=None,
+                            thumbnail_png=None,
+                            error="Empty PDF (0 pages)",
+                        )
+                    page = doc[0]
+                    rect = page.rect
+                    width, height = int(rect.width), int(rect.height)
+                    thumb_png = None
+                    if Image is not None:
+                        scale = min(thumb_size[0] / max(rect.width, 1), thumb_size[1] / max(rect.height, 1))
+                        scale = max(0.05, min(scale, 2.0))
+                        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                        thumb_png = pix.tobytes("png")
                 return InspectionResult(
                     item_id=item.item_id,
                     size_bytes=size_bytes,
@@ -191,18 +196,20 @@ def render_preview_page(
 
     if item.is_pdf:
         ensure_dependencies()
-        with fitz.open(item.path) as doc:
-            if doc.needs_pass:
-                raise PdfEngineError("This PDF is password-protected.")
-            total = doc.page_count
-            if total == 0:
-                raise PdfEngineError("This PDF has no pages.")
-            idx = max(0, min(page_index, total - 1))
-            page = doc[idx]
-            scale = max(0.15, min(zoom * 1.4, 5.0))
-            matrix = fitz.Matrix(scale, scale).prerotate(rotation % 360)
-            pix = page.get_pixmap(matrix=matrix, alpha=False)
-            return Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB"), total
+        with _FITZ_LOCK:
+            with fitz.open(item.path) as doc:
+                if doc.needs_pass:
+                    raise PdfEngineError("This PDF is password-protected.")
+                total = doc.page_count
+                if total == 0:
+                    raise PdfEngineError("This PDF has no pages.")
+                idx = max(0, min(page_index, total - 1))
+                page = doc[idx]
+                scale = max(0.15, min(zoom * 1.4, 5.0))
+                matrix = fitz.Matrix(scale, scale).prerotate(rotation % 360)
+                pix = page.get_pixmap(matrix=matrix, alpha=False)
+                png_bytes = pix.tobytes("png")
+        return Image.open(io.BytesIO(png_bytes)).convert("RGB"), total
 
     img = _open_normalized_image(item.path)
     rot = rotation % 360
@@ -228,11 +235,13 @@ def _image_to_pdf_bytes(path: str) -> bytes:
             img.save(buf, format="JPEG", quality=92, optimize=True)
         else:
             img.save(buf, format="PNG")
-        with fitz.open(stream=buf.getvalue(), filetype="jpeg" if ext in (".jpg", ".jpeg") else "png") as fitz_img:
-            return fitz_img.convert_to_pdf()
+        with _FITZ_LOCK:
+            with fitz.open(stream=buf.getvalue(), filetype="jpeg" if ext in (".jpg", ".jpeg") else "png") as fitz_img:
+                return fitz_img.convert_to_pdf()
 
-    with fitz.open(path) as fitz_img:
-        return fitz_img.convert_to_pdf()
+    with _FITZ_LOCK:
+        with fitz.open(path) as fitz_img:
+            return fitz_img.convert_to_pdf()
 
 
 def merge_files(
@@ -258,7 +267,8 @@ def merge_files(
     tmp_fd, tmp_path = tempfile.mkstemp(prefix=".pdf_merger_", suffix=".tmp", dir=out_dir)
     os.close(tmp_fd)
 
-    merged_doc = fitz.open()
+    with _FITZ_LOCK:
+        merged_doc = fitz.open()
     pages_merged = 0
     try:
         for file_idx, item in enumerate(items):
@@ -283,14 +293,18 @@ def merge_files(
 
             try:
                 if item.is_pdf:
-                    with fitz.open(item.path) as src:
+                    with _FITZ_LOCK:
+                        src = fitz.open(item.path)
                         if src.needs_pass:
+                            src.close()
                             raise PdfEngineError(f"Password-protected PDF cannot be merged: {item.name}")
                         src_count = src.page_count
+                    try:
                         for p in range(src_count):
                             if cancel_event and cancel_event.is_set():
                                 raise MergeCancelledError("Merge cancelled by user.")
-                            merged_doc.insert_pdf(src, from_page=p, to_page=p)
+                            with _FITZ_LOCK:
+                                merged_doc.insert_pdf(src, from_page=p, to_page=p)
                             pages_merged += 1
                             if progress_cb and src_count > 1 and (p + 1) % 5 == 0:
                                 denom = max(total_estimated, pages_merged)
@@ -305,11 +319,15 @@ def merge_files(
                                         message=f"Merging {item.name} (page {p + 1}/{src_count})",
                                     )
                                 )
+                    finally:
+                        with _FITZ_LOCK:
+                            src.close()
                 else:
                     pdf_bytes = _image_to_pdf_bytes(item.path)
-                    with fitz.open(stream=pdf_bytes, filetype="pdf") as src:
-                        merged_doc.insert_pdf(src)
-                        pages_merged += src.page_count
+                    with _FITZ_LOCK:
+                        with fitz.open(stream=pdf_bytes, filetype="pdf") as src:
+                            merged_doc.insert_pdf(src)
+                            pages_merged += src.page_count
             except MergeCancelledError:
                 raise
             except PdfEngineError:
@@ -333,10 +351,11 @@ def merge_files(
                 )
             )
 
-        page_count = merged_doc.page_count
-        merged_doc.save(tmp_path, garbage=4, deflate=True)
-        merged_doc.close()
-        merged_doc = None
+        with _FITZ_LOCK:
+            page_count = merged_doc.page_count
+            merged_doc.save(tmp_path, garbage=4, deflate=True)
+            merged_doc.close()
+            merged_doc = None
 
         if cancel_event and cancel_event.is_set():
             raise MergeCancelledError("Merge cancelled by user.")
@@ -366,7 +385,8 @@ def merge_files(
         )
     finally:
         if merged_doc is not None:
-            merged_doc.close()
+            with _FITZ_LOCK:
+                merged_doc.close()
         if tmp_path and os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)

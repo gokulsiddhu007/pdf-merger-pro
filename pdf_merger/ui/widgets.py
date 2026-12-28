@@ -41,26 +41,29 @@ class Tooltip:
 
     def _show(self) -> None:
         self._after_id = None
-        if not self.widget.winfo_exists():
-            return
-        text = self._text() if callable(self._text) else self._text
-        if not text:
-            return
-        self._hide()
-        theme = self._get_theme()
-        x = self.widget.winfo_rootx() + min(self.widget.winfo_width() // 2, 40)
-        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
-        tip = tk.Toplevel(self.widget)
-        tip.wm_overrideredirect(True)
-        tip.wm_geometry(f"+{x}+{y}")
         try:
-            tip.attributes("-topmost", True)
-        except Exception:
-            pass
-        frame = tk.Frame(tip, bg=theme.toast_bg, padx=8, pady=4, highlightbackground=theme.border_strong, highlightthickness=1)
-        frame.pack()
-        tk.Label(frame, text=text, bg=theme.toast_bg, fg=theme.toast_fg, font=(self._font_family, 9), justify="left").pack()
-        self._tip = tip
+            if not self.widget.winfo_exists():
+                return
+            text = self._text() if callable(self._text) else self._text
+            if not text:
+                return
+            self._hide()
+            theme = self._get_theme()
+            x = self.widget.winfo_rootx() + min(self.widget.winfo_width() // 2, 40)
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+            tip = tk.Toplevel(self.widget)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry(f"+{x}+{y}")
+            try:
+                tip.attributes("-topmost", True)
+            except Exception:
+                pass
+            frame = tk.Frame(tip, bg=theme.toast_bg, padx=8, pady=4, highlightbackground=theme.border_strong, highlightthickness=1)
+            frame.pack()
+            tk.Label(frame, text=text, bg=theme.toast_bg, fg=theme.toast_fg, font=(self._font_family, 9), justify="left").pack()
+            self._tip = tip
+        except tk.TclError:
+            self._hide()
 
     def _hide(self, _event: tk.Event | None = None) -> None:
         self._cancel()
@@ -210,8 +213,13 @@ class FlatButton(tk.Frame):
             bg = self._bg
             fg = self._fg
             cur = self._cursor
-        self.configure(bg=bg, highlightbackground=self._border_color, cursor=cur)
-        self._label.configure(bg=bg, fg=fg, cursor=cur)
+        try:
+            if not self.winfo_exists() or not self._label.winfo_exists():
+                return
+            self.configure(bg=bg, highlightbackground=self._border_color, cursor=cur)
+            self._label.configure(bg=bg, fg=fg, cursor=cur)
+        except tk.TclError:
+            pass
 
     def _on_enter(self, _event: tk.Event) -> None:
         self._hovered = True
@@ -228,7 +236,12 @@ class FlatButton(tk.Frame):
     def _on_release(self, event: tk.Event) -> None:
         if not self._enabled:
             return
-        inside = 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height()
+        try:
+            if not self.winfo_exists():
+                return
+            inside = 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height()
+        except tk.TclError:
+            return
         self._render_state(pressed=False)
         if inside and self._command is not None:
             self._command()
@@ -301,4 +314,8 @@ class ToastBanner(tk.Frame):
             except Exception:
                 pass
             self._after_id = None
-        self.place_forget()
+        try:
+            if self.winfo_exists():
+                self.place_forget()
+        except tk.TclError:
+            pass

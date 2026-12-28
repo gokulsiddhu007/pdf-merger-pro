@@ -95,3 +95,54 @@ def test_merge_cancellation_cleans_temp_file(sample_files: dict[str, Path], tmp_
 def test_merge_empty_raises(tmp_path: Path):
     with pytest.raises(PdfEngineError):
         merge_files([], str(tmp_path / "empty.pdf"))
+
+
+def test_concurrent_inspect_preview_and_merge_thread_safe(sample_files: dict[str, Path], tmp_path: Path):
+    """Ensure concurrent callers serialize safely through _FITZ_LOCK without errors."""
+    items = [
+        FileItem.from_path(str(sample_files["pdf_a"])),
+        FileItem.from_path(str(sample_files["pdf_b"])),
+        FileItem.from_path(str(sample_files["png"])),
+    ]
+    errors: list[Exception] = []
+
+    def do_inspect() -> None:
+        try:
+            for _ in range(5):
+                for it in items:
+                    res = inspect_file(it)
+                    assert res.error is None
+        except Exception as exc:
+            errors.append(exc)
+
+    def do_preview() -> None:
+        try:
+            for _ in range(5):
+                img, total = render_preview_page(items[0], page_index=0, zoom=0.8)
+                assert total == 3
+                assert img.width > 0
+        except Exception as exc:
+            errors.append(exc)
+
+    def do_merge(idx: int) -> None:
+        try:
+            out = tmp_path / f"concurrent_{idx}.pdf"
+            res = merge_files(items, str(out))
+            assert res.total_pages == 6
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=do_inspect),
+        threading.Thread(target=do_inspect),
+        threading.Thread(target=do_preview),
+        threading.Thread(target=do_merge, args=(1,)),
+        threading.Thread(target=do_merge, args=(2,)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+
+    assert not errors, f"Concurrent PyMuPDF errors: {errors}"
+

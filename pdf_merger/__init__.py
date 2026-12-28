@@ -1,7 +1,7 @@
 """PDF Merger Pro desktop application package."""
 
 APP_NAME = "PDF Merger Pro"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 APP_AUTHOR = "Gokul Charan"
 APP_REPO_URL = "https://github.com/gokulsiddhu007/pdf-merger-pro"
 

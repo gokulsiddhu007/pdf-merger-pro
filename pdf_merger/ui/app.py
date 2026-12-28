@@ -16,10 +16,11 @@ except Exception:  # pragma: no cover
     Image = ImageTk = None
 
 try:
-    from tkinterdnd2 import DND_FILES, TkinterDnD
+    from tkinterdnd2 import COPY, DND_FILES, TkinterDnD
 
     _HAS_DND = True
 except Exception:  # pragma: no cover
+    COPY = "copy"
     DND_FILES = None
     TkinterDnD = None
     _HAS_DND = False
@@ -135,8 +136,8 @@ class PdfMergerApp:
         self._thumb_photo_cache: dict[tuple[str, str], "ImageTk.PhotoImage"] = {}
         self._app_icon_photo: "ImageTk.PhotoImage | None" = None
 
-        # Background worker infrastructure
-        self.workers = BackgroundTasks(max_workers=3)
+        # Background worker infrastructure (single worker keeps PyMuPDF strictly serialized)
+        self.workers = BackgroundTasks(max_workers=1)
         self.events: UiEventQueue = UiEventQueue()
         self._merging = False
         self._cancel_event: threading.Event | None = None
@@ -145,6 +146,12 @@ class PdfMergerApp:
         self._resize_job: str | None = None
         self._last_cols = 4
         self._drop_hover = False
+        self._pending_render = False
+        self._in_render = False
+        self._batch_dirty = False
+        self._empty_size: tuple[int, int] = (0, 0)
+        self._empty_cta_frame: tk.Frame | None = None
+        self._card_name_font = tkfont.Font(root=self.root, family=self.font_family, size=9, weight="bold")
 
         # Drag-and-drop reorder state (grid view)
         self._drag_index: int | None = None
@@ -156,6 +163,7 @@ class PdfMergerApp:
         self._drag_cards: list[tk.Widget] = []
         self._grab: tuple[int, int] = (0, 0)
         self._anim: dict[tk.Widget, object] = {}
+        self._anim_jobs: dict[tk.Widget, str] = {}
 
         self._configure_window()
         self._build_menu()
@@ -550,30 +558,51 @@ class PdfMergerApp:
     def _setup_os_drop(self) -> None:
         if not self.dnd_available or DND_FILES is None:
             return
-        for widget in (self.root, self.workspace_card, self.canvas, self.content_frame):
-            try:
-                widget.drop_target_register(DND_FILES)
-                widget.dnd_bind("<<Drop>>", self._on_os_drop)
-                widget.dnd_bind("<<DropEnter>>", lambda _e: self._set_drop_hover(True))
-                widget.dnd_bind("<<DropLeave>>", lambda _e: self._set_drop_hover(False))
-            except Exception:
-                pass
+        try:
+            # Register only on the top-level window so tkdnd never fires nested
+            # duplicate events across overlapping child widgets.
+            self.root.drop_target_register(DND_FILES)
+            self.root.dnd_bind("<<Drop>>", self._on_os_drop)
+            self.root.dnd_bind("<<DropEnter>>", self._on_drop_enter)
+            self.root.dnd_bind("<<DropPosition>>", self._on_drop_position)
+            self.root.dnd_bind("<<DropLeave>>", self._on_drop_leave)
+        except Exception:
+            self.dnd_available = False
+
+    def _on_drop_enter(self, _event: tk.Event) -> str:
+        self._set_drop_hover(True)
+        return COPY
+
+    def _on_drop_position(self, _event: tk.Event) -> str:
+        return COPY
+
+    def _on_drop_leave(self, _event: tk.Event) -> None:
+        self._set_drop_hover(False)
 
     def _set_drop_hover(self, active: bool) -> None:
         if self._drop_hover == active:
             return
         self._drop_hover = active
         t = self.theme
-        if active:
-            self.workspace_card.configure(highlightbackground=t.accent, highlightthickness=2)
-            self.canvas.configure(bg=t.drop_active_bg)
+        bg = t.drop_active_bg if active else t.bg_surface
+        box_fill = t.drop_active_bg if active else t.bg_subtle
+        outline = t.accent if active else t.border_strong
+        try:
+            self.workspace_card.configure(highlightbackground=t.accent if active else t.border, highlightthickness=2 if active else 1)
+            self.canvas.configure(bg=bg)
             if not self.items:
-                self._render_empty_state()
-        else:
-            self.workspace_card.configure(highlightbackground=t.border, highlightthickness=1)
-            self.canvas.configure(bg=t.bg_surface)
-            if not self.items:
-                self._render_empty_state()
+                # Recolor existing canvas items in place; destroying widgets
+                # inside an active OLE/tkdnd drag can crash on Windows.
+                self.canvas.itemconfigure("dropzone_box", fill=box_fill, outline=outline)
+                self.canvas.itemconfigure(
+                    "dropzone_title",
+                    text="Release to add files" if active else "Drop PDF or image files here",
+                    fill=t.accent if active else t.text,
+                )
+                if self._empty_cta_frame is not None and self._empty_cta_frame.winfo_exists():
+                    self._empty_cta_frame.configure(bg=box_fill)
+        except tk.TclError:
+            pass
 
     def _bind_wheel(self, attach: bool) -> None:
         if attach:
@@ -605,6 +634,7 @@ class PdfMergerApp:
         self.set_theme(new_name)
 
     def set_theme(self, name: str) -> None:
+        self._cancel_drag()
         self.theme = get_theme(name)
         self.settings.theme = self.theme.name
         self._save_settings()
@@ -780,6 +810,7 @@ class PdfMergerApp:
     def undo(self) -> None:
         if self._merging or not self.history.can_undo:
             return
+        self._cancel_drag()
         res = self.history.undo(self.items)
         if res is None:
             return
@@ -793,6 +824,7 @@ class PdfMergerApp:
     def redo(self) -> None:
         if self._merging or not self.history.can_redo:
             return
+        self._cancel_drag()
         res = self.history.redo(self.items)
         if res is None:
             return
@@ -904,50 +936,74 @@ class PdfMergerApp:
             return
         self.settings.last_open_dir = folder
         self._save_settings()
-        candidates = sorted(
-            os.path.join(folder, name)
-            for name in os.listdir(folder)
-            if os.path.isfile(os.path.join(folder, name)) and is_supported_file(os.path.join(folder, name))
-        )
+        try:
+            candidates = sorted(
+                os.path.join(folder, name)
+                for name in os.listdir(folder)
+                if os.path.isfile(os.path.join(folder, name)) and is_supported_file(os.path.join(folder, name))
+            )
+        except OSError as exc:
+            self.toast.show(f"Could not read folder: {exc.strerror or exc}", self.theme)
+            return
         if not candidates:
             self.toast.show("No supported PDF or image files found in folder", self.theme)
             return
         self.add_paths(candidates)
 
-    def _on_os_drop(self, event: tk.Event) -> None:
+    def _on_os_drop(self, event: tk.Event) -> str:
         self._set_drop_hover(False)
         if self._merging:
-            return
-        raw_paths = list(self.root.tk.splitlist(event.data))
+            return COPY
+        data = getattr(event, "data", "") or ""
+        try:
+            raw_paths = list(self.root.tk.splitlist(data))
+        except tk.TclError:
+            raw_paths = [str(data).strip("{}")]
         expanded: list[str] = []
-        for path in raw_paths:
-            if os.path.isdir(path):
-                for name in sorted(os.listdir(path)):
-                    full = os.path.join(path, name)
-                    if os.path.isfile(full) and is_supported_file(full):
-                        expanded.append(full)
-            elif os.path.isfile(path):
-                expanded.append(path)
-        self.add_paths(expanded)
+        for raw in raw_paths:
+            path = str(raw).strip()
+            if not path:
+                continue
+            try:
+                if os.path.isdir(path):
+                    for name in sorted(os.listdir(path)):
+                        full = os.path.join(path, name)
+                        if os.path.isfile(full) and is_supported_file(full):
+                            expanded.append(full)
+                elif os.path.isfile(path):
+                    expanded.append(path)
+            except OSError:
+                continue
+        if expanded:
+            # Defer widget creation/inspection until the OLE <<Drop>> handler
+            # has returned cleanly to Windows Shell / tkdnd.
+            self.root.after(0, lambda paths=expanded: self.add_paths(paths))
+        return COPY
 
     def add_paths(self, paths: list[str]) -> int:
+        if self._merging:
+            return 0
+        self._cancel_drag()
         existing = {os.path.normcase(os.path.abspath(it.path)) for it in self.items}
         new_items: list[FileItem] = []
         skipped_unsupported = 0
         skipped_dupes = 0
 
         for raw in paths:
-            if not os.path.isfile(raw):
+            try:
+                if not os.path.isfile(raw):
+                    continue
+                if not is_supported_file(raw):
+                    skipped_unsupported += 1
+                    continue
+                key = os.path.normcase(os.path.abspath(raw))
+                if key in existing:
+                    skipped_dupes += 1
+                    continue
+                existing.add(key)
+                new_items.append(FileItem.from_path(raw))
+            except OSError:
                 continue
-            if not is_supported_file(raw):
-                skipped_unsupported += 1
-                continue
-            key = os.path.normcase(os.path.abspath(raw))
-            if key in existing:
-                skipped_dupes += 1
-                continue
-            existing.add(key)
-            new_items.append(FileItem.from_path(raw))
 
         if not new_items:
             if skipped_unsupported:
@@ -977,6 +1033,7 @@ class PdfMergerApp:
     def remove_item(self, index: int) -> None:
         if self._merging or not (0 <= index < len(self.items)):
             return
+        self._cancel_drag()
         name = self.items[index].name
         self._record_history(f"Remove {name}")
         removed = self.items.pop(index)
@@ -987,6 +1044,7 @@ class PdfMergerApp:
     def remove_selected(self) -> None:
         if self._merging or not self.selected_ids:
             return
+        self._cancel_drag()
         count = sum(1 for it in self.items if it.item_id in self.selected_ids)
         if not count:
             return
@@ -1000,6 +1058,7 @@ class PdfMergerApp:
     def clear_all(self) -> None:
         if self._merging or not self.items:
             return
+        self._cancel_drag()
         if len(self.items) > 1:
             if not messagebox.askyesno(
                 APP_NAME,
@@ -1017,6 +1076,7 @@ class PdfMergerApp:
     def move_item(self, index: int, target: int, *, label: str = "Reorder files") -> None:
         if self._merging or not (0 <= index < len(self.items)):
             return
+        self._cancel_drag()
         target = max(0, min(len(self.items) - 1, target))
         if index == target:
             return
@@ -1028,6 +1088,7 @@ class PdfMergerApp:
     def move_selected(self, delta: int) -> None:
         if self._merging or not self.selected_ids or len(self.items) < 2:
             return
+        self._cancel_drag()
         indices = sorted(i for i, it in enumerate(self.items) if it.item_id in self.selected_ids)
         if not indices:
             return
@@ -1047,6 +1108,7 @@ class PdfMergerApp:
     def move_selected_to_edge(self, edge: int) -> None:
         if self._merging or not self.selected_ids or len(self.items) < 2:
             return
+        self._cancel_drag()
         selected = [it for it in self.items if it.item_id in self.selected_ids]
         others = [it for it in self.items if it.item_id not in self.selected_ids]
         new_order = (selected + others) if edge == 0 else (others + selected)
@@ -1069,6 +1131,7 @@ class PdfMergerApp:
     def sort_items(self, mode: str) -> None:
         if self._merging or len(self.items) < 2:
             return
+        self._cancel_drag()
         before_ids = [it.item_id for it in self.items]
         key_labels = {
             "name_asc": "Sort by name (A→Z)",
@@ -1112,13 +1175,11 @@ class PdfMergerApp:
         self._render_workspace()
 
     def _on_escape(self) -> None:
-        if self._dragging:
-            self._dragging = False
-            self._drag_index = None
-            self._drag_card = None
-            self._anim.clear()
-            self._render_workspace()
-            self.toast.show("Reorder cancelled", self.theme, duration_ms=1400)
+        if self._drag_index is not None or self._dragging:
+            was_dragging = self._dragging
+            self._cancel_drag(rerender=True)
+            if was_dragging:
+                self.toast.show("Reorder cancelled", self.theme, duration_ms=1400)
             return
         if self.selected_ids:
             self.selected_ids.clear()
@@ -1174,6 +1235,7 @@ class PdfMergerApp:
     def set_view_mode(self, mode: str) -> None:
         if mode not in ("grid", "list") or self.settings.view_mode == mode:
             return
+        self._cancel_drag()
         self.settings.view_mode = mode
         self._save_settings()
         self._apply_theme()
@@ -1202,6 +1264,8 @@ class PdfMergerApp:
             return None
 
     def _sync_scrollregion(self, _event: tk.Event | None = None) -> None:
+        if not self.canvas.winfo_exists():
+            return
         bbox = self.canvas.bbox("all")
         if bbox:
             self.canvas.configure(scrollregion=(0, 0, bbox[2], bbox[3] + 16))
@@ -1209,52 +1273,82 @@ class PdfMergerApp:
     def _on_canvas_configure(self, event: tk.Event) -> None:
         self.canvas.itemconfigure(self._canvas_window, width=max(event.width, 320))
         if not self.items:
-            self._render_empty_state()
+            size = (event.width, event.height)
+            if size != self._empty_size:
+                self._render_empty_state()
+            return
+        if self._drag_index is not None or self._dragging:
+            self._pending_render = True
             return
         if self.settings.view_mode == "grid":
             new_cols = self._compute_cols(event.width)
             if new_cols != self._last_cols:
                 if self._resize_job is not None:
-                    self.root.after_cancel(self._resize_job)
+                    try:
+                        self.root.after_cancel(self._resize_job)
+                    except Exception:
+                        pass
                 self._resize_job = self.root.after(45, self._render_workspace)
 
     def _compute_cols(self, width: int) -> int:
         usable = max(width - 36, CARD_WIDTH)
         return max(1, usable // (CARD_WIDTH + CARD_GAP))
 
-    def _clear_content(self) -> None:
+    def _cancel_animations(self) -> None:
+        for job_id in list(self._anim_jobs.values()):
+            try:
+                self.root.after_cancel(job_id)
+            except Exception:
+                pass
+        self._anim_jobs.clear()
         self._anim.clear()
+
+    def _clear_content(self) -> None:
+        self._cancel_animations()
+        self._empty_cta_frame = None
         for child in self.content_frame.winfo_children():
             child.destroy()
 
     def _render_workspace(self) -> None:
         self._resize_job = None
-        self._clear_content()
-        self.canvas.delete("dropzone")
-        t = self.theme
-        self.content_frame.configure(bg=t.bg_surface)
-        self.canvas.configure(bg=t.drop_active_bg if self._drop_hover else t.bg_surface)
-
-        if not self.items:
-            self.canvas.itemconfigure(self._canvas_window, state="hidden")
-            self._render_empty_state()
-            self._update_action_states()
+        if self._in_render or not self.root.winfo_exists():
             return
+        if self._drag_index is not None or self._dragging:
+            self._pending_render = True
+            return
+        self._in_render = True
+        self._pending_render = False
+        try:
+            self._clear_content()
+            self.canvas.delete("dropzone")
+            self._empty_size = (0, 0)
+            t = self.theme
+            self.content_frame.configure(bg=t.bg_surface)
+            self.canvas.configure(bg=t.drop_active_bg if self._drop_hover else t.bg_surface)
 
-        self.canvas.itemconfigure(self._canvas_window, state="normal")
-        if self.settings.view_mode == "grid":
-            self._render_grid_view()
-        else:
-            self._render_list_view()
-        self._update_action_states()
-        self.content_frame.update_idletasks()
-        self._sync_scrollregion()
+            if not self.items:
+                self.canvas.itemconfigure(self._canvas_window, state="hidden")
+                self._render_empty_state()
+                self._update_action_states()
+                return
+
+            self.canvas.itemconfigure(self._canvas_window, state="normal")
+            if self.settings.view_mode == "grid":
+                self._render_grid_view()
+            else:
+                self._render_list_view()
+            self._update_action_states()
+            self.root.after_idle(self._sync_scrollregion)
+        finally:
+            self._in_render = False
 
     def _render_empty_state(self) -> None:
         self.canvas.delete("dropzone")
+        self._empty_cta_frame = None
         t = self.theme
         cw = max(self.canvas.winfo_width(), 640)
         ch = max(self.canvas.winfo_height(), 380)
+        self._empty_size = (self.canvas.winfo_width(), self.canvas.winfo_height())
 
         box_w = min(560, cw - 64)
         box_h = min(310, ch - 52)
@@ -1276,7 +1370,7 @@ class PdfMergerApp:
             outline=outline_col,
             width=2,
             dash=(7, 5),
-            tags="dropzone",
+            tags=("dropzone", "dropzone_box"),
         )
 
         cx = cw / 2
@@ -1290,7 +1384,7 @@ class PdfMergerApp:
             text="Release to add files" if self._drop_hover else "Drop PDF or image files here",
             fill=t.accent if self._drop_hover else t.text,
             font=(self.font_family, 15, "bold"),
-            tags="dropzone",
+            tags=("dropzone", "dropzone_title"),
         )
         self.canvas.create_text(
             cx,
@@ -1331,6 +1425,7 @@ class PdfMergerApp:
             px += pill_w + pill_gap
 
         cta_frame = tk.Frame(self.canvas, bg=fill_bg)
+        self._empty_cta_frame = cta_frame
         FlatButton(
             cta_frame,
             text="Add Files",
@@ -1444,7 +1539,7 @@ class PdfMergerApp:
                 thumb_lbl.pack(expand=True)
 
             # Filename & metadata (pixel-measured truncation prevents clipping on any OS font)
-            card_font = tkfont.Font(family=self.font_family, size=9, weight="bold")
+            card_font = self._card_name_font
             display_name = item.name
             max_px = CARD_WIDTH - 22
             if card_font.measure(display_name) > max_px:
@@ -1616,9 +1711,25 @@ class PdfMergerApp:
     # ------------------------------------------------------------------
     # Acrobat-style drag-and-drop card reordering
     # ------------------------------------------------------------------
+    def _cancel_drag(self, *, rerender: bool = False) -> None:
+        had_state = self._drag_index is not None or self._dragging or self._drag_card is not None
+        self._dragging = False
+        self._drag_index = None
+        self._drag_card = None
+        self._drag_cards = []
+        self._slots = []
+        self._cancel_animations()
+        if rerender and had_state:
+            self._render_workspace()
+
     def _start_drag(self, event: tk.Event, index: int, card: tk.Frame) -> None:
-        if self._merging or len(self.items) < 2:
+        if self._merging or len(self.items) < 2 or not (0 <= index < len(self.items)):
             self._drag_index = None
+            self._drag_card = None
+            return
+        if not card.winfo_exists():
+            self._drag_index = None
+            self._drag_card = None
             return
         self._drag_index = index
         self._drag_card = card
@@ -1629,80 +1740,108 @@ class PdfMergerApp:
     def _drag_motion(self, event: tk.Event) -> None:
         if self._drag_index is None or self._drag_card is None:
             return
+        if not self._drag_card.winfo_exists():
+            self._cancel_drag(rerender=True)
+            return
         if not hasattr(self, "_grid_container") or not self._grid_container.winfo_exists():
+            self._cancel_drag(rerender=True)
             return
         sx, sy = self._drag_start
         if not self._dragging and abs(event.x_root - sx) + abs(event.y_root - sy) < 6:
             return
 
         grid = self._grid_container
-        if not self._dragging:
-            self._dragging = True
-            cards = [c for c in grid.winfo_children() if hasattr(c, "card_index")]
-            cards.sort(key=lambda c: c.card_index)  # type: ignore[attr-defined]
-            self._drag_cards = cards
-            self._slots = [(c.winfo_x(), c.winfo_y(), c.winfo_width(), c.winfo_height()) for c in cards]
-            # Freeze container height so switching from grid() to place() doesn't collapse scroll region
-            grid.configure(width=grid.winfo_width(), height=grid.winfo_height())
-            grid.pack_propagate(False)
-            for pos, c in enumerate(cards):
-                c.grid_remove()
-                x, y, w, h = self._slots[pos]
-                c.place(x=x, y=y, width=w, height=h)
-            self._drag_card.lift()
-            self._drag_card.configure(highlightbackground=self.theme.accent, highlightthickness=2)
-            ox, oy = self._slots[self._drag_index][0], self._slots[self._drag_index][1]
-            self._grab = (
-                event.x_root - grid.winfo_rootx() - ox,
-                event.y_root - grid.winfo_rooty() - oy,
+        try:
+            if not self._dragging:
+                cards = [c for c in grid.winfo_children() if hasattr(c, "card_index") and c.winfo_exists()]
+                cards.sort(key=lambda c: c.card_index)  # type: ignore[attr-defined]
+                if len(cards) < 2 or self._drag_index >= len(cards):
+                    self._cancel_drag(rerender=self._pending_render)
+                    return
+                slots = [(c.winfo_x(), c.winfo_y(), c.winfo_width(), c.winfo_height()) for c in cards]
+                if any(w <= 1 or h <= 1 for _x, _y, w, h in slots):
+                    return
+                self._dragging = True
+                self._drag_cards = cards
+                self._slots = slots
+                # Freeze container height so switching from grid() to place() doesn't collapse scroll region
+                gw, gh = grid.winfo_width(), grid.winfo_height()
+                if gw > 1 and gh > 1:
+                    grid.configure(width=gw, height=gh)
+                    grid.pack_propagate(False)
+                for pos, c in enumerate(cards):
+                    c.grid_remove()
+                    x, y, w, h = self._slots[pos]
+                    c.place(x=x, y=y, width=w, height=h)
+                self._drag_card.lift()
+                self._drag_card.configure(highlightbackground=self.theme.accent, highlightthickness=2)
+                ox, oy = self._slots[self._drag_index][0], self._slots[self._drag_index][1]
+                self._grab = (
+                    sx - grid.winfo_rootx() - ox,
+                    sy - grid.winfo_rooty() - oy,
+                )
+                self._cancel_animations()
+
+            if not self._slots or self._drag_index >= len(self._slots):
+                self._cancel_drag(rerender=True)
+                return
+
+            px = event.x_root - grid.winfo_rootx() - self._grab[0]
+            py = event.y_root - grid.winfo_rooty() - self._grab[1]
+            w, h = self._slots[self._drag_index][2], self._slots[self._drag_index][3]
+            self._drag_card.place(x=px, y=py, width=w, height=h)
+
+            cx, cy = px + w // 2, py + h // 2
+            target = min(
+                range(len(self._slots)),
+                key=lambda i: (self._slots[i][0] + self._slots[i][2] // 2 - cx) ** 2
+                + (self._slots[i][1] + self._slots[i][3] // 2 - cy) ** 2,
             )
-            self._anim = {}
-
-        px = event.x_root - grid.winfo_rootx() - self._grab[0]
-        py = event.y_root - grid.winfo_rooty() - self._grab[1]
-        w, h = self._slots[self._drag_index][2], self._slots[self._drag_index][3]
-        self._drag_card.place(x=px, y=py, width=w, height=h)
-
-        cx, cy = px + w // 2, py + h // 2
-        target = min(
-            range(len(self._slots)),
-            key=lambda i: (self._slots[i][0] + self._slots[i][2] // 2 - cx) ** 2
-            + (self._slots[i][1] + self._slots[i][3] // 2 - cy) ** 2,
-        )
-        if target != self._insert_at:
-            self._insert_at = target
-            order = [i for i in range(len(self._drag_cards)) if i != self._drag_index]
-            order.insert(target, self._drag_index)
-            for slot, card_i in enumerate(order):
-                if card_i == self._drag_index:
-                    continue
-                self._slide_to(self._drag_cards[card_i], self._slots[slot][0], self._slots[slot][1])
+            if target != self._insert_at:
+                self._insert_at = target
+                order = [i for i in range(len(self._drag_cards)) if i != self._drag_index]
+                order.insert(target, self._drag_index)
+                for slot, card_i in enumerate(order):
+                    if card_i == self._drag_index or card_i >= len(self._drag_cards):
+                        continue
+                    self._slide_to(self._drag_cards[card_i], self._slots[slot][0], self._slots[slot][1])
+        except tk.TclError:
+            self._cancel_drag(rerender=True)
 
     def _slide_to(self, card: tk.Widget, tx: int, ty: int) -> None:
         token = object()
+        prev_job = self._anim_jobs.pop(card, None)
+        if prev_job is not None:
+            try:
+                self.root.after_cancel(prev_job)
+            except Exception:
+                pass
         self._anim[card] = token
 
         def step() -> None:
-            if self._anim.get(card) is not token or not card.winfo_exists():
+            self._anim_jobs.pop(card, None)
+            if not self._dragging or self._anim.get(card) is not token:
                 return
-            x, y = card.winfo_x(), card.winfo_y()
-            dx, dy = tx - x, ty - y
-            if abs(dx) <= 2 and abs(dy) <= 2:
-                card.place(x=tx, y=ty)
+            try:
+                if not card.winfo_exists() or not self.root.winfo_exists():
+                    return
+                x, y = card.winfo_x(), card.winfo_y()
+                dx, dy = tx - x, ty - y
+                if abs(dx) <= 2 and abs(dy) <= 2:
+                    card.place(x=tx, y=ty)
+                    return
+                card.place(x=int(x + dx * 0.35), y=int(y + dy * 0.35))
+                self._anim_jobs[card] = self.root.after(16, step)
+            except tk.TclError:
                 return
-            card.place(x=int(x + dx * 0.35), y=int(y + dy * 0.35))
-            self.root.after(16, step)
 
         step()
 
     def _end_drag(self, event: tk.Event, index: int) -> None:
         if self._dragging:
             src, target = self._drag_index, self._insert_at
-            self._dragging = False
-            self._drag_index = None
-            self._drag_card = None
-            self._anim.clear()
-            if src is not None and src != target:
+            self._cancel_drag(rerender=False)
+            if src is not None and src != target and 0 <= src < len(self.items) and 0 <= target < len(self.items):
                 self._record_history("Reorder files")
                 item = self.items.pop(src)
                 self.items.insert(target, item)
@@ -1820,8 +1959,16 @@ class PdfMergerApp:
     def _poll_events(self) -> None:
         if not self.root.winfo_exists():
             return
+        self._batch_dirty = False
         self.events.drain(self._handle_event, max_items=40)
-        self._poll_id = self.root.after(40, self._poll_events)
+        if self._batch_dirty:
+            self._batch_dirty = False
+            if self._drag_index is not None or self._dragging:
+                self._pending_render = True
+            else:
+                self._render_workspace()
+        if self.root.winfo_exists():
+            self._poll_id = self.root.after(40, self._poll_events)
 
     def _handle_event(self, kind: str, payload) -> None:
         if kind == "inspected":
@@ -1841,8 +1988,9 @@ class PdfMergerApp:
                 self._thumb_png_cache[result.item_id] = result.thumbnail_png
                 self._thumb_photo_cache.pop((result.item_id, "grid"), None)
                 self._thumb_photo_cache.pop((result.item_id, "list"), None)
-            if matched and not self._dragging:
-                self._render_workspace()
+            if matched:
+                # Coalesce multiple finished inspections into one render per poll tick.
+                self._batch_dirty = True
         elif kind == "merge_progress":
             progress: MergeProgress = payload
             if self._progress_modal is not None:
@@ -1876,6 +2024,9 @@ class PdfMergerApp:
 
     def shutdown(self) -> None:
         """Stop timers and worker threads cleanly (safe to call from tests)."""
+        self._cancel_drag(rerender=False)
+        if hasattr(self, "toast"):
+            self.toast.hide()
         if self._cancel_event is not None:
             self._cancel_event.set()
         if self._poll_id is not None:
