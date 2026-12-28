@@ -19,17 +19,30 @@ def _pump(root: tk.Tk, duration: float = 0.25) -> None:
         time.sleep(0.015)
 
 
-@pytest.fixture
-def app(tmp_path: Path):
+@pytest.fixture(scope="module")
+def tk_root():
     if os.name != "nt" and not os.environ.get("DISPLAY"):
         pytest.skip("No DISPLAY available for Tkinter smoke test")
     root = tk.Tk()
     root.withdraw()
-    instance = PdfMergerApp(root=root, settings_path=tmp_path / "settings.json", enable_persistence=True)
-    yield instance
-    instance.shutdown()
+    yield root
     if root.winfo_exists():
         root.destroy()
+
+
+@pytest.fixture
+def app(tk_root: tk.Tk, tmp_path: Path):
+    for child in list(tk_root.winfo_children()):
+        child.destroy()
+    instance = PdfMergerApp(root=tk_root, settings_path=tmp_path / "settings.json", enable_persistence=True)
+    yield instance
+    instance.shutdown()
+    for child in list(tk_root.winfo_children()):
+        try:
+            child.destroy()
+        except tk.TclError:
+            pass
+    tk_root.withdraw()
 
 
 def test_app_add_reorder_undo_redo_theme_and_merge(app: PdfMergerApp, sample_files: dict[str, Path], tmp_path: Path):
